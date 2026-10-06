@@ -25,6 +25,24 @@ def load_connectome(source: str | Path) -> Connectome:
     return Connectome.load(path)
 
 
+def make_network(weights, params: LIFParams, seed: int | None, backend: str = "numpy"):
+    """``numpy`` (CPU, default), ``cuda`` (custom kernels, fastest), ``torch`` / ``torch:<device>``."""
+    backend = str(backend or "numpy").lower()
+    if backend == "cuda":
+        from .lif_cuda import CudaLIFNetwork, cuda_kernels_available
+
+        if cuda_kernels_available():
+            return CudaLIFNetwork(weights, params, seed=seed)
+        warnings.warn("CUDA kernels unavailable (need an NVIDIA GPU and cupy-cuda12x[ctk]); using torch backend", stacklevel=2)
+        backend = "torch"
+    if backend.startswith("torch"):
+        from .lif_torch import TorchLIFNetwork
+
+        device = backend.split(":", 1)[1] if ":" in backend else None
+        return TorchLIFNetwork(weights, params, seed=seed, device=device)
+    return LIFNetwork(weights, params, seed=seed)
+
+
 class Brain:
     """A simulated fly brain with sensory entry points and motor read-outs."""
 
@@ -50,7 +68,7 @@ class Brain:
 
         params = LIFParams.from_dict(bcfg.get("lif"))
         seed = bcfg.get("seed", 0) if seed is None else seed
-        self.net = _net if _net is not None else LIFNetwork(connectome.weights, params, seed=seed)
+        self.net = _net if _net is not None else make_network(connectome.weights, params, seed, bcfg.get("backend", "numpy"))
         for g, mv in (bcfg.get("bias") or {}).items():
             idx = connectome.group(g)
             if idx.size:

@@ -54,6 +54,11 @@ class MotorDecoder:
             self.settle_s = 0.0
 
     @property
+    def brake_level(self) -> float:
+        """Looming-driven caution (0 = none), decays over a couple of seconds."""
+        return self._brake
+
+    @property
     def settled(self) -> bool:
         return self._elapsed >= self.settle_s
 

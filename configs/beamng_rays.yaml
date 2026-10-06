@@ -1,0 +1,127 @@
+# A fruit fly drives a car in BeamNG.drive (v0.39+), sensing the world through rays instead of the screen.
+#   1. Install the "LLM Drive" mod (D:\Code\BeamNG.tech, run install.ps1). It adds the llm_sense / llm_drive MCP tools.
+#   2. In BeamNG: Options > Advanced > "Enable MCP server". Load any map, sit in a car.
+#   3. flydrones drive --config configs/beamng_rays.yaml
+brain:
+  source: ../data/malecns_brain.npz   # full MaleCNS v1.0, 166,700 neurons
+  backend: cuda
+  bias:                    # tonic drive, set so both sides rest at ~15 Hz. With equal bias the right side
+    DNg02_L: 8.0           # rests at 5 Hz against 16 Hz on the left, leaving it no room to drop, and the
+    DNg02_R: 12.0          # fly can then turn right but hardly left (measured offline, see rays.guide_gain)
+  record_neurons: 600
+
+vision:
+  source: rays             # eye features computed from ray geometry (senses/rays.py), no screen capture
+  grid: [6, 8]
+
+rays:
+  flow_sat_dps: 120        # image motion that saturates T4/T5 (a wall 3 m to the side at 22 km/h)
+  flow_speed_cap_ms: 3.0   # scenery flow stops growing above 11 km/h: it reports nearness, not speed (see senses/rays.py)
+  loom_tau_on: 0.3         # 1/s: looming starts (time-to-contact 3.3 s)
+  loom_tau_full: 1.2       # 1/s: looming saturates (time-to-contact 0.83 s)
+  loom_smooth: 0.5
+  corridor_m: 1.2          # only obstacles within this far of the car's straight-ahead path loom
+  rotation_flow: false     # the car's own turning is cancelled from the optic flow (efference copy)
+  # Road edges as walls: off. The edges are a straight extension of the current road segment, so in a bend
+  # the fly steers into the curve, "hits" the edge it is leaving and brakes (seen live on West Coast).
+  # Road keeping is done by the guidance below; looming is for real obstacles only.
+  road_walls: false
+  road_wall_flow: false    # with road_walls on: edges also sweep across the eyes (biases this brain to the right)
+  # Road guidance: when the road's aim point (the mod's road.aheadBearingDeg) is off to one side, the fly is
+  # shown front-to-back flow on the opposite eye, as if a wall were sliding past there, and steers away from
+  # it - toward the road. Measured offline: steering rises with the flow up to ~0.6 on both sides, then flattens.
+  guide_gain: 0.6          # flow shown at full pull (0 = off)
+  guide_sat_deg: 30        # bearing at which the pull is full
+  guide_left_boost: 1.0    # extra flow for left turns, if the two sides ever need rebalancing
+
+# Looming input gain per side. In this MaleCNS build the right giant fibre needs about 40 Hz more LPLC2
+# drive than the left to start firing (measured: left starts ~140 Hz, right ~180 Hz), so the right side
+# gets a higher ceiling; both then fire from looming ~0.55 up to saturation.
+inputs:
+  LPLC2_L: {max_hz: 260}
+  LPLC2_R: {max_hz: 300}
+
+decoder:
+  settle_s: 2.0
+  smoothing: 0.3
+  cruise: 0.35
+  brake_terms: {}          # no direct escape-neuron -> brake path; braking goes through car.escape_hold_s
+  escape:
+    terms: [DNp01_L, DNp01_R]
+    threshold_hz: 60
+    mode: brake
+    duration_s: 1.0
+  axes:
+    yaw:                   # -> steering
+      gain: 0.05
+      terms: {DNg02_R: 1.0, DNg02_L: -1.0, DNp03_L: 0.8, DNp03_R: -0.8}
+    throttle: {gain: 0.0, terms: {}}
+
+car:
+  # Steering is read from ~490 descending-neuron groups at once (fitted offline by `flydrones calibrate-rays`,
+  # held-out R^2 0.97), not from DNg02 right-minus-left alone as in decoder.axes.yaw above. DNg02 is ~14
+  # neurons a side: its signal for a full road pull is 1-5 Hz against +-5 Hz of tick-to-tick noise, which
+  # made the car twitch and wander. Re-run calibrate-rays after changing anything under `rays:` or `brain:`.
+  # Without the two lines below the DNg02 mapping is used (then set steer_gain: 1.8, steer_cubic: 0).
+  readout_file: readout_rays.json
+  readout_controls: [steering]
+  steer_gain: 0.3          # steering per unit of read-out (-1..1): gentle around straight ahead ...
+  steer_cubic: 0.6         # ... plus this times its cube: firm for a big pull (a bend)
+  # Speed-scaled steering: off. With a reference of 60 km/h the steering above that speed is scaled by
+  # (60 / speed) ** power. Tried on a racetrack at 150+ km/h: it still spun at times and could no longer
+  # hold a line, and looked worse than without it. Left here to experiment with (0 = off).
+  steer_speed_ref_kmh: 0
+  steer_speed_power: 1.5
+  # target_speed_kmh, bend_slow and the lookahead below are starting values only: a mod that sends
+  # `settings` in its snapshots (the in-game LLM Drive menu) overrides them live.
+  lookahead:               # aim point distance asked of the mod: base_m + time_s * speed
+    base_m: 10
+    time_s: 1.2
+  # Tested on West Coast USA: 3 minutes / 2.2 km at this target, on the road throughout, no damage.
+  # At a target of 80 it leaves the road in bends.
+  target_speed_kmh: 60
+  cruise_gain: 0.05
+  # Speed in bends: the rule of thumb below (bend_slow), which is what drove well around the track at a
+  # 200 km/h target. The in-game Aggression slider scales it (0.3 = this value, 1 = no slowing).
+  bend_slow: 0.5           # at full road pull, or the road turning bend_full_deg further on, the target speed is halved
+  bend_full_deg: 60
+  # Experimental, OFF: cap the speed by the mod's road.safeSpeedKmh (the curve's real radius and the room
+  # left to brake) and brake in zones before turn-in. Tried live on 2026-10-06 and judged worse each time:
+  # first it dabbed the brake all through the bends, then it stop-started (a bug since fixed, see
+  # CarPilot._curve_speed_control). Not driven since that fix. The keys below only matter when it is on.
+  curve_speed: false
+  curve_brake_reach_kmh: 5     # the falling cap only calls for braking once the car is within this of it
+  curve_brake_full_kmh_s: 30   # slowing rate a full brake application is assumed to give
+  curve_brake_gain: 0.06       # extra brake per km/h over the cap
+  # Brake in zones, not dabs: braking starts once a real amount is called for and is then held until it
+  # is clearly no longer needed. Inside a bend the fly only lifts off, unless it is well over the cap.
+  curve_brake_on: 0.25         # brake demand that opens a braking zone
+  curve_brake_off: 0.08        # demand below which it closes ...
+  curve_brake_min_s: 0.5       # ... but not sooner than this
+  in_bend_tolerance_kmh: 8     # past turn-in: no braking unless this far over the cap
+  curve_lift_kmh: 1.5          # over the cap by this without braking: off the throttle
+  curve_cap_rise_kmh_s: 25     # the cap rises at most this fast (no surging between bends)
+  overspeed_kmh: 8         # this far above target: brake, firmer the further over (downhill, or arriving at a bend)
+  overspeed_brake: 0.3
+  coast_threshold: 0.15
+  brake_threshold: 0.45
+  escape_brake: 0.7
+  frontal_escape_hz: 60    # BOTH giant fibres above this = threat ahead
+  escape_hold_s: 0.2
+  saccade_gain: 0.001      # one side's escape neurons -> steer away from that side
+  saccade_smooth: 0.2
+  saccade_min_hz: 100
+  max_steer: 0.8
+  max_throttle: 0.5
+  max_speed_kmh: 70
+  brake_gain: 1.0
+  slew_per_s: 3.0
+  unstick:                 # dead end: crawling below slow_kmh for after_s -> reverse for reverse_s, nose toward the way on
+    after_s: 3.0
+    slow_kmh: 6.0
+    reverse_s: 2.0
+    throttle: 0.35
+    steer: 0.6
+
+control:
+  hz: 20

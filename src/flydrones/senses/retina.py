@@ -72,13 +72,36 @@ def box_blur(img: np.ndarray, r: int) -> np.ndarray:
 
 class Retina:
     def __init__(self, width: int = 96, height: int = 72, grid: tuple[int, int] = (6, 8), flow_gain: float = 1.2,
-                 loom_gain: float = 5.0, blur: int = 1, loom_floor: float = 0.05):
+                 loom_gain: float = 5.0, blur: int = 1, loom_floor: float = 0.05, loom_adapt: float = 0.0,
+                 light_adapt: bool = False, loom_mode: str = "flow", loom_horizon: float = 0.58,
+                 loom_tau_on: float = 0.5, loom_tau_full: float = 1.5, loom_smooth: float = 1.0):
         self.w, self.h = int(width) // 2 * 2, int(height)
         self.rows, self.cols = int(grid[0]), int(grid[1])
         self.flow_gain = float(flow_gain)
         self.loom_gain = float(loom_gain)
         self.loom_floor = float(loom_floor)
         self.blur = int(blur)
+        # 0 = off. Otherwise the per-frame rate of a slow baseline that is subtracted from the
+        # expansion signal, so steady flow from one's own forward motion stops counting as
+        # looming and only expansion ABOVE the recent level does (sensory adaptation).
+        self.loom_adapt = float(loom_adapt)
+        self._loom_base: float | None = None
+        # photoreceptor light adaptation: normalise each frame's mean and contrast
+        self.light_adapt = bool(light_adapt)
+        # "flow": looming = expansion of the texture flow field (original).
+        # "scale": LPLC2-like - how fast the left / centre / right thirds of the view ABOVE the
+        # horizon are zooming (1 / time-to-contact). Works on untextured walls because it only
+        # needs their silhouette edges, and ignores the ground, which always expands.
+        self.loom_mode = str(loom_mode)
+        self.loom_horizon = float(loom_horizon)
+        self.loom_tau_on = float(loom_tau_on)  # 1/s where looming starts (time-to-contact 2 s)
+        self.loom_tau_full = float(loom_tau_full)  # 1/s where looming saturates (0.67 s)
+        self._scale_grids = None
+        # temporal integration of 1/tau (EMA factor per frame, 1 = none): a real approach keeps
+        # growing over several frames, single-frame matching noise does not
+        self.loom_smooth = float(loom_smooth)
+        self._inv_tau_s: dict[str, float] | None = None
+        self.last_inv_tau = {"L": 0.0, "C": 0.0, "R": 0.0}
         self.prev: np.ndarray | None = None
         self.prev_exp = {"L": 0.0, "R": 0.0}
         self._loom_ema: float | None = None
@@ -87,17 +110,64 @@ class Retina:
     def from_config(cls, cfg: dict) -> Retina:
         v = cfg.get("vision", {})
         return cls(v.get("width", 96), v.get("height", 72), tuple(v.get("grid", (6, 8))), v.get("flow_gain", 1.2),
-                   v.get("loom_gain", 5.0), v.get("blur", 1), v.get("loom_floor", 0.05))
+                   v.get("loom_gain", 5.0), v.get("blur", 1), v.get("loom_floor", 0.05), v.get("loom_adapt", 0.0),
+                   v.get("light_adapt", False), v.get("loom_mode", "flow"), v.get("loom_horizon", 0.58),
+                   v.get("loom_tau_on", 0.5), v.get("loom_tau_full", 1.5), v.get("loom_smooth", 1.0))
 
     def reset(self) -> None:
         self.prev = None
         self._loom_ema = None
+        self._loom_base = None
+        self._inv_tau_s = None
 
-    def encode(self, frame: np.ndarray | None) -> VisualFrame:
+    def _scale_looming(self, img: np.ndarray, prev: np.ndarray, dt: float) -> dict[str, float]:
+        """1/time-to-contact per sector (L, C, R) from the best zoom between frames."""
+        h, w = img.shape
+        hy = int(self.loom_horizon * h)
+        if self._scale_grids is None or self._scale_grids[0] != img.shape:
+            scales = np.linspace(0.99, 1.20, 15).astype(np.float32)
+            ys, xs = np.mgrid[0:hy, 0:w].astype(np.float32)
+            cx, cy = (w - 1) / 2, float(hy)  # focus of expansion: centre of the horizon
+            grids = []
+            for sc in scales:  # where each current pixel was in the previous frame
+                sy, sx = cy + (ys - cy) / sc, cx + (xs - cx) / sc
+                y0, x0 = np.floor(sy).astype(int).clip(0, h - 2), np.floor(sx).astype(int).clip(0, w - 2)
+                grids.append((y0, x0, (sy - y0).clip(0, 1), (sx - x0).clip(0, 1)))
+            self._scale_grids = (img.shape, scales, grids)
+        _, scales, grids = self._scale_grids
+        cur = img[:hy]
+        gy, gx = np.gradient(cur)
+        wgt = np.sqrt(gx * gx + gy * gy)  # edges carry the information
+        thirds = np.array_split(np.arange(w), 3)
+        errs = np.zeros((len(scales), 3), np.float32)
+        for k, (y0, x0, fy, fx) in enumerate(grids):
+            warped = ((prev[y0, x0] * (1 - fx) + prev[y0, x0 + 1] * fx) * (1 - fy)
+                      + (prev[y0 + 1, x0] * (1 - fx) + prev[y0 + 1, x0 + 1] * fx) * fy)
+            e = np.abs(cur - warped) * wgt
+            errs[k] = [e[:, t].sum() / (wgt[:, t].sum() + 1e-6) for t in thirds]
+        out = {}
+        for j, name in enumerate("LCR"):
+            k = int(np.argmin(errs[:, j]))
+            if 0 < k < len(scales) - 1:  # parabolic refinement between neighbouring scales
+                a, b, c = errs[k - 1, j], errs[k, j], errs[k + 1, j]
+                off = 0.5 * (a - c) / (a - 2 * b + c + 1e-9)
+                sc = scales[k] + float(np.clip(off, -0.5, 0.5)) * (scales[1] - scales[0])
+            else:
+                sc = scales[k]
+            clarity = (errs[:, j].max() - errs[k, j]) / (errs[:, j].max() + 1e-6)  # how clear the match is
+            out[name] = float(max(0.0, sc - 1.0) / max(dt, 1e-3)) * float(np.clip(clarity * 4, 0, 1))
+        return out
+
+    def encode(self, frame: np.ndarray | None, ego_expansion: float = 0.0, dt: float = 0.05) -> VisualFrame:
+        """``ego_expansion``: expansion expected from one's own forward motion (a corollary
+        discharge, e.g. from vehicle speed). It is subtracted before the looming channels."""
         if frame is None:
             zero = np.zeros((self.rows, self.cols), np.float32)
             return VisualFrame({e: EyeFeatures({f: zero for f in FEATURES}) for e in "LR"})
-        img = box_blur(resize(to_gray(frame), self.w, self.h), self.blur)
+        img = resize(to_gray(frame), self.w, self.h)
+        if self.light_adapt:
+            img = np.clip(0.5 + 0.2 * (img - img.mean()) / (img.std() + 0.02), 0.0, 1.0).astype(np.float32)
+        img = box_blur(img, self.blur)
         prev = self.prev if self.prev is not None and self.prev.shape == img.shape else img
         self.prev = img
 
@@ -131,9 +201,30 @@ class Retina:
         exp_l = _expansion(vx[:, : self.cols], vy[:, : self.cols], texture[:, : self.cols])
         exp_r = _expansion(vx[:, self.cols :], vy[:, self.cols :], texture[:, self.cols :])
         self._loom_ema = exp_all if self._loom_ema is None else 0.5 * self._loom_ema + 0.5 * exp_all
-        loom_level = float(np.clip((self._loom_ema - self.loom_floor) * self.loom_gain, 0, 1))
+        loom_in = self._loom_ema - ego_expansion
+        exp_l, exp_r = exp_l - ego_expansion, exp_r - ego_expansion
+        if self.loom_adapt > 0:
+            base = self._loom_base
+            cur = max(0.0, loom_in)
+            base = cur if base is None else base + self.loom_adapt * (cur - base)
+            self._loom_base = base
+            loom_in = loom_in - base
+            exp_l, exp_r = exp_l - base, exp_r - base
+        loom_level = float(np.clip((loom_in - self.loom_floor) * self.loom_gain, 0, 1))
         side_l = float(np.clip(0.5 + (exp_l - exp_r) * 2.0, 0.0, 1.0))
         loom_by_eye = {"L": loom_level * min(1.0, 2 * side_l), "R": loom_level * min(1.0, 2 * (1 - side_l))}
+        if self.loom_mode == "scale":
+            it = self._scale_looming(img, prev, dt) if prev is not img else {"L": 0.0, "C": 0.0, "R": 0.0}
+            if self._inv_tau_s is None or self.loom_smooth >= 1.0:
+                self._inv_tau_s = dict(it)
+            else:
+                a = self.loom_smooth
+                self._inv_tau_s = {k: (1 - a) * self._inv_tau_s[k] + a * v for k, v in it.items()}
+            it = self._inv_tau_s
+            self.last_inv_tau = it
+            span = self.loom_tau_full - self.loom_tau_on
+            lv = {k: float(np.clip((v - self.loom_tau_on) / span, 0, 1)) for k, v in it.items()}
+            loom_by_eye = {"L": max(lv["L"], 0.8 * lv["C"]), "R": max(lv["R"], 0.8 * lv["C"])}
         bright = cells(img).mean(-1)
 
         eyes: dict[str, EyeFeatures] = {}

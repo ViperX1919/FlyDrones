@@ -6,6 +6,7 @@ import argparse
 import copy
 import csv
 import sys
+import time
 
 import numpy as np
 
@@ -26,6 +27,8 @@ def _cfg(args):
     over = {}
     if getattr(args, "brain", None):
         over.setdefault("brain", {})["source"] = args.brain
+    if getattr(args, "backend", None):
+        over.setdefault("brain", {})["backend"] = args.backend
     return load_config(getattr(args, "config", None), over)
 
 
@@ -269,6 +272,84 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def cmd_beamng_check(args) -> int:
+    """Read-only: find the game, report the car and grab one frame. Does not touch the controls."""
+    from .games.beamng import BeamNGMCP, WindowCapture
+    from .senses import Retina
+
+    mcp = BeamNGMCP()
+    print(f"BeamNG MCP server on 127.0.0.1:{mcp.port}")
+    print("simulation:", mcp.call("get_simulation_state"))
+    print("player vehicle:", mcp.call("get_player_vehicle_id"))
+    print("camera:", mcp.call("get_camera_state"))
+    cap = WindowCapture()
+    t0 = time.perf_counter()
+    frame = cap.grab()
+    print(f"captured {frame.shape[1]}x{frame.shape[0]} in {(time.perf_counter() - t0) * 1000:.1f} ms")
+    if args.save:
+        from PIL import Image
+
+        Image.fromarray(frame[..., ::-1]).save(args.save)
+        print(f"frame -> {args.save}")
+    v = Retina().encode(frame)
+    print(f"retina ok: brightness L={v.eyes['L'].get('brightness').mean():.2f} R={v.eyes['R'].get('brightness').mean():.2f}")
+    cap.close()
+    mcp.close()
+    return 0
+
+
+def cmd_drive(args) -> int:
+    from .car import CarPilot, drive
+    from .games.beamng import BeamNGCar, BeamNGMCP, RayCar
+
+    cfg = _cfg(args)
+    brain = _brain(cfg)
+    if cfg.get("vision", {}).get("source") == "rays":
+        car = RayCar(BeamNGMCP())
+    else:
+        car = BeamNGCar(BeamNGMCP())
+    if args.camera:
+        print(car.mcp.call("set_camera", name=args.camera))
+    pilot = CarPilot(brain, car, cfg)
+    drive(pilot, seconds=args.seconds, hz=float(cfg.get("control", {}).get("hz", 20)), log_path=args.log)
+    return 0
+
+
+def cmd_record_drive(args) -> int:
+    from .drive_readout import record
+    from .games.beamng import BeamNGCar, BeamNGMCP
+
+    cfg = _cfg(args)
+    brain = _brain(cfg)
+    record(brain, BeamNGCar(BeamNGMCP()), cfg, args.out, args.seconds, float(cfg.get("control", {}).get("hz", 20)))
+    return 0
+
+
+def cmd_replay_drive(args) -> int:
+    from .drive_readout import replay
+
+    cfg = _cfg(args)
+    replay(_brain(cfg), cfg, args.recording, args.out)
+    return 0
+
+
+def cmd_calibrate_rays(args) -> int:
+    from .drive_readout import calibrate_rays, fit
+
+    cfg = _cfg(args)
+    rec = calibrate_rays(_brain(cfg), cfg, args.recording, args.seconds, args.seed)
+    fit([rec], args.out, ridge=args.ridge)
+    print(f"use it: set car.readout_file: {args.out} and car.readout_controls: [steering]")
+    return 0
+
+
+def cmd_fit_drive(args) -> int:
+    from .drive_readout import fit
+
+    fit(args.recordings, args.out, ridge=args.ridge)
+    return 0
+
+
 def _write_log(path, rows) -> None:
     if not rows:
         return
@@ -288,6 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
     def common(sp):
         sp.add_argument("--config", help="YAML file overriding defaults")
         sp.add_argument("--brain", help="minifly or path to a built .npz brain")
+        sp.add_argument("--backend", help="numpy (CPU) | cuda (custom kernels) | torch | torch:cpu")
 
     sp = sub.add_parser("demo", help="simulated drone + scripted hand gestures")
     common(sp)
@@ -323,6 +405,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--live", action="store_true")
     sp.add_argument("--log")
     sp.set_defaults(func=cmd_fly)
+
+    sp = sub.add_parser("beamng-check", help="read-only test of the BeamNG.drive connection")
+    sp.add_argument("--save", help="save the captured frame as an image")
+    sp.set_defaults(func=cmd_beamng_check)
+
+    sp = sub.add_parser("drive", help="let the fly drive the player car in BeamNG.drive")
+    common(sp)
+    sp.add_argument("--seconds", type=float)
+    sp.add_argument("--camera", help="switch the game camera first, e.g. hood or driver")
+    sp.add_argument("--log", help="write a CSV drive log")
+    sp.set_defaults(func=cmd_drive)
+
+    sp = sub.add_parser("record-drive", help="you drive in BeamNG while the fly brain watches (read-only)")
+    common(sp)
+    sp.add_argument("--seconds", type=float, default=240)
+    sp.add_argument("--out", default="recordings/drive.npz")
+    sp.set_defaults(func=cmd_record_drive)
+
+    sp = sub.add_parser("replay-drive", help="re-run the brain on a recording's frames with the current config")
+    common(sp)
+    sp.add_argument("recording")
+    sp.add_argument("--out", required=True)
+    sp.set_defaults(func=cmd_replay_drive)
+
+    sp = sub.add_parser("calibrate-rays", help="fit the steering read-out for ray driving, offline (no game needed)")
+    common(sp)
+    sp.add_argument("--seconds", type=float, default=600, help="brain time of synthetic scenes to calibrate on")
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--recording", default="recordings/rays_calibration.npz")
+    sp.add_argument("--out", default="readout_rays.json")
+    sp.add_argument("--ridge", type=float, default=30.0)
+    sp.set_defaults(func=cmd_calibrate_rays)
+
+    sp = sub.add_parser("fit-drive", help="fit the driving read-out from recordings")
+    sp.add_argument("recordings", nargs="+")
+    sp.add_argument("--out", default="readout_drive.json")
+    sp.add_argument("--ridge", type=float, default=10.0)
+    sp.set_defaults(func=cmd_fit_drive)
 
     sp = sub.add_parser("download", help="download connectome data")
     sp.add_argument("dataset", choices=["malecns"])

@@ -1,0 +1,67 @@
+# A fruit fly drives a car in BeamNG.drive (v0.39+).
+#   1. In BeamNG: Options > Advanced > "Enable MCP server". Load any map, sit in a car.
+#   2. flydrones beamng-check                       (read-only connection test)
+#   3. flydrones drive --config configs/beamng.yaml
+brain:
+  source: ../data/malecns_brain.npz   # full MaleCNS v1.0, 166,700 neurons
+  backend: cuda                       # custom CUDA kernels (~6x real time on an RTX 5060 Ti)
+  bias:
+    DNg02_L: 8.0
+    DNg02_R: 8.0
+  record_neurons: 600
+
+vision:
+  width: 128
+  height: 72
+  grid: [6, 8]
+  light_adapt: true        # photoreceptor-style gain control (normalise brightness / contrast)
+  loom_mode: scale         # LPLC2-like: zoom rate (1/time-to-contact) of L/C/R sectors above the horizon
+  loom_horizon: 0.58       # horizon height in the captured view (hood camera)
+  loom_tau_on: 1.2         # 1/s: looming starts
+  loom_tau_full: 2.5       # 1/s: looming saturates (time-to-contact 0.4 s)
+  loom_smooth: 0.2         # temporal integration of 1/tau; tuned by replaying recordings/drive4_sdr through the brain
+  # --- settings below are for loom_mode: flow ---
+  loom_adapt: 0.03         # steady forward flow is not a threat; only expansion above it is
+  loom_floor: 0.08         # expansion noise at cruise is ~0.1; tuned offline on recordings/drive2.npz
+  loom_gain: 6.0
+  ego_expansion_max: 0.12  # corollary discharge: expansion expected from the car's own speed ...
+  ego_speed_sat_kmh: 35    # ... saturating at this speed (measured from recorded fly's-eye frames)
+
+decoder:
+  settle_s: 2.0
+  smoothing: 0.3
+  cruise: 0.35             # how hard the fly presses the gas when nothing scares it
+  brake_terms: {}          # no direct escape-neuron -> brake path; braking goes through car.escape_hold_s
+  escape:
+    terms: [DNp01_L, DNp01_R]
+    threshold_hz: 60         # only a strong giant-fiber burst counts as an escape
+    mode: brake
+    duration_s: 1.0
+  axes:
+    yaw:                   # -> steering
+      gain: 0.05
+      terms: {DNg02_R: 1.0, DNg02_L: -1.0, DNp03_L: 0.8, DNp03_R: -0.8}
+    throttle: {gain: 0.0, terms: {}}
+
+car:
+  readout_file: readout_drive.json   # from `flydrones fit-drive`; remove to use the default mapping
+  readout_controls: [steering]       # held-out R^2: steering 0.59, throttle/brake ~0 -> those use
+  target_speed_kmh: 40               #   cruise control + the fly's looming reflex instead
+  cruise_gain: 0.05
+  coast_threshold: 0.15    # fly caution above this: foot off the gas (coast)
+  brake_threshold: 0.45    # ... above this: brake. One pedal at a time.
+  escape_brake: 0.7        # giant-fiber escape: firm, not a full slam
+  frontal_escape_hz: 60    # BOTH giant fibres above this = threat ahead
+  escape_hold_s: 0.2       # ... for this long -> brake (~1.8/min offline); shorter -> coast (~10/min)
+  saccade_gain: 0.001      # one side's escape neurons -> gentle steer away (0.2 at 200 Hz difference)
+  saccade_smooth: 0.2
+  saccade_min_hz: 100
+  steer_gain: 1.0
+  max_steer: 0.8
+  max_throttle: 0.5
+  max_speed_kmh: 50        # throttle is cut above this
+  brake_gain: 1.0
+  slew_per_s: 3.0          # max change per second of every control
+
+control:
+  hz: 20

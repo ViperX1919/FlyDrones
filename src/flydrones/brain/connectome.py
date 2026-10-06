@@ -227,6 +227,28 @@ def _pick(cols, *candidates):
     return None
 
 
+def _sides(ann, n: int) -> np.ndarray:
+    """Per-neuron "L" / "R" / "".
+
+    MaleCNS v1.0 fills ``rootSide`` for only ~8% of bodies; ``somaSide`` covers
+    most of the rest and the ``instance`` suffix (``LPLC2_L``) the remainder.
+    Take the first of those that says L or R.
+    """
+    out = np.full(n, "", dtype=object)
+    cols = [c for c in (_pick(ann.columns, "somaSide", "soma_side"), _pick(ann.columns, "rootSide", "root_side"),
+                        _pick(ann.columns, "side")) if c]
+    for c in cols:
+        s = ann[c].astype(str).str.upper().str[:1].to_numpy()
+        fill = (out == "") & np.isin(s, ["L", "R"])
+        out[fill] = s[fill]
+    inst = _pick(ann.columns, "instance")
+    if inst:
+        s = ann[inst].astype(str).str.extract(r"_([LR])$")[0].fillna("").to_numpy()
+        fill = (out == "") & (s != "")
+        out[fill] = s[fill]
+    return out.astype(str)
+
+
 def build_malecns(
     data_dir: str | Path,
     min_synapses: int = 3,
@@ -251,7 +273,6 @@ def build_malecns(
     ann = feather.read_table(data_dir / MALECNS_FILES["annotations"]).to_pandas()
     body_col = _pick(ann.columns, "bodyId", "body_id", "body")
     type_col = _pick(ann.columns, "type", "cell_type", "celltype")
-    side_col = _pick(ann.columns, "rootSide", "somaSide", "side", "root_side", "soma_side")
     sc_col = _pick(ann.columns, "superclass", "super_class")
     status_col = _pick(ann.columns, "status", "statusLabel")
     if body_col is None or type_col is None:
@@ -313,7 +334,7 @@ def build_malecns(
     W = sparse.csc_matrix((vals, (rows, cols)), shape=(n, n), dtype=np.float32)
     log(f"weights: scanned {total:,} rows, kept {W.nnz:,} connections (>= {min_synapses} synapses)")
 
-    sides = ann[side_col].astype(str).str.upper().str[:1].replace({"N": "", "U": ""}).to_numpy() if side_col else np.array([""] * n)
+    sides = _sides(ann, n)
     return Connectome(
         name="malecns-v1.0",
         weights=W,
