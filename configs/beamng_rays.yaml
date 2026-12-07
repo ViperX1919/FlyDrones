@@ -58,6 +58,9 @@ decoder:
     throttle: {gain: 0.0, terms: {}}
 
 car:
+  # Live brain picture for the mod's "Fly Brain" HUD app: which of ~8,000 drawn neurons fired each tick.
+  # The file is written by `flydrones export-brain-view --out <this path>`; without it nothing is sent.
+  brain_view: D:/Code/BeamNG.tech/mod/ui/modules/apps/FlyBrain/layout.json
   # Steering is read from ~490 descending-neuron groups at once (fitted offline by `flydrones calibrate-rays`,
   # held-out R^2 0.97), not from DNg02 right-minus-left alone as in decoder.axes.yaw above. DNg02 is ~14
   # neurons a side: its signal for a full road pull is 1-5 Hz against +-5 Hz of tick-to-tick noise, which

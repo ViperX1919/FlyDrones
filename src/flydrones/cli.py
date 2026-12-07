@@ -343,6 +343,15 @@ def cmd_calibrate_rays(args) -> int:
     return 0
 
 
+def cmd_export_brain_view(args) -> int:
+    from .viz.brain_view import export_layout
+
+    cfg = _cfg(args)
+    export_layout(cfg["brain"]["source"], args.annotations, args.out, n=args.neurons)
+    print("the pilot sends live activity for it when car.brain_view points at that file")
+    return 0
+
+
 def cmd_fit_drive(args) -> int:
     from .drive_readout import fit
 
@@ -437,6 +446,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", default="readout_rays.json")
     sp.add_argument("--ridge", type=float, default=30.0)
     sp.set_defaults(func=cmd_calibrate_rays)
+
+    sp = sub.add_parser("export-brain-view", help="write the neuron layout the BeamNG Fly Brain HUD app draws")
+    common(sp)
+    sp.add_argument("--annotations", default="../data/malecns_v1/body-annotations-male-cns-v1.0-minconf-0.5.feather")
+    sp.add_argument("--out", required=True, help="layout.json in the mod's ui/modules/apps/FlyBrain folder")
+    sp.add_argument("--neurons", type=int, default=8192)
+    sp.set_defaults(func=cmd_export_brain_view)
 
     sp = sub.add_parser("fit-drive", help="fit the driving read-out from recordings")
     sp.add_argument("recordings", nargs="+")

@@ -125,6 +125,20 @@ class CarPilot:
         self._reverse_steer = 0.0
         self._out = CarControls()
         self.history: list[dict] = []
+        # Live brain picture for the mod's Fly Brain HUD app (rays only). Optional: without the layout
+        # file from `flydrones export-brain-view` nothing is sent and driving is unaffected.
+        self.brain_view = None
+        view = c.get("brain_view")
+        if self.rays and view:
+            from pathlib import Path
+
+            if Path(view).is_file():
+                from .viz.brain_view import BrainView
+
+                self.brain_view = BrainView(view, brain.connectome.n)
+                print(f"sending live brain activity for {self.brain_view.idx.size} neurons ({view})")
+            else:
+                print(f"no brain-view layout at {view}; run `flydrones export-brain-view --out {view}` to enable the HUD app")
 
     def _open_side(self) -> float:
         """+1 if the way on is to the right, -1 if to the left: the road ahead if known, else the clearer side."""
@@ -361,10 +375,19 @@ class CarPilot:
         # correction at 50 km/h is a spin at 150. Above steer_speed_ref the steering is scaled down.
         if self.steer_speed_ref > 0 and self.car.state.ok and self.car.state.speed_kmh > self.steer_speed_ref:
             steer *= (self.steer_speed_ref / self.car.state.speed_kmh) ** self.steer_speed_power
-        back_steer = self._unstick(dt)
-        if back_steer is not None:
-            steer, throttle, brake, note = back_steer, self.unstick_throttle, 0.0, "backing out"
+        if self.rays and self.car.sense().get("paused"):
+            # Paused from the game: the mod ignores commands and the player has the car. Keep the brain
+            # running on what it sees, but forget anything that would make it lurch on resume.
+            self._slow_s, self._reverse_left, self._threat_s = 0.0, 0.0, 0.0
+            self._out = CarControls()
+            steer, throttle, brake, note, back_steer = 0.0, 0.0, 0.0, "paused", None
+        else:
+            back_steer = self._unstick(dt)
+            if back_steer is not None:
+                steer, throttle, brake, note = back_steer, self.unstick_throttle, 0.0, "backing out"
         out = self._limit(CarControls(steer, throttle, brake, back_steer is not None), dt)
+        if self.brain_view is not None:  # ride along with the command: what fired this tick, for the HUD app
+            self.car.viz = {"bits": self.brain_view.frame(self.brain.last_counts), "note": note}
         state = self.car.send(out)
         loop_ms = (time.perf_counter() - t0) * 1000.0
         self.history.append({"t": round(t, 3), "steer": out.steering, "throttle": out.throttle, "brake": out.brake,

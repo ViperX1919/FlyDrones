@@ -259,6 +259,26 @@ def test_curve_speed_from_the_mod_caps_speed_and_brakes_hard(mod):
     assert c.throttle > 0 and 80 <= pilot._cap <= 90
 
 
+def test_paused_from_the_game_sends_nothing_and_does_not_back_out(mod):
+    game, port = mod
+    cfg = load_config(None, {"brain": {"source": "minifly"}, "vision": {"source": "rays"},
+                             "decoder": {"settle_s": 0.0, "cruise": 0.3},
+                             "car": {"slew_per_s": 100, "unstick": {"after_s": 0.2, "reverse_s": 2.0}}})
+    pilot = CarPilot(Brain(load_connectome("minifly"), cfg), RayCar(BeamNGMCP(port=port)), cfg)
+
+    def tick(paused):
+        pilot.car.snapshot = {**snapshot(speed_kmh=0.0), **({"paused": True} if paused else {})}
+        pilot.car._parse_sense(json.dumps(pilot.car.snapshot))
+        return pilot.tick(0.0, 0.05)
+
+    for _ in range(20):  # a second standing still while paused: would normally count as stuck
+        info = tick(paused=True)
+    assert (info.controls.steering, info.controls.throttle, info.controls.brake, info.controls.reverse) == (0, 0, 0, False)
+    assert info.note == "paused"
+    info = tick(paused=False)  # resumed: drives off forwards, no pent-up "backing out"
+    assert info.note != "backing out" and not info.controls.reverse and info.controls.throttle > 0
+
+
 def test_curve_speed_is_off_by_default(mod):
     game, port = mod
     cfg = load_config(None, {"brain": {"source": "minifly"}, "vision": {"source": "rays"},

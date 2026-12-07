@@ -57,17 +57,25 @@ class BeamNGMCP:
         self._id = 0
 
     def _find_port(self) -> int:
-        # the game binds the next free port if 29292 is taken
-        for p in range(BASE_PORT, BASE_PORT + PORT_TRIES):
-            try:
-                c = http.client.HTTPConnection(self.host, p, timeout=0.5)
-                c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}),
-                          {"Content-Type": "application/json"})
-                if c.getresponse().status == 200:
-                    c.close()
-                    return p
-            except OSError:
-                continue
+        # The game binds the next free port if 29292 is taken. It answers once per rendered frame, so
+        # while it is loading a level or reloading its UI a reply can take seconds: be patient with a
+        # port that accepts the connection, and come back for a second and third look before giving up.
+        for attempt in range(3):
+            for p in range(BASE_PORT, BASE_PORT + PORT_TRIES):
+                try:
+                    c = http.client.HTTPConnection(self.host, p, timeout=0.5 if attempt == 0 else 5.0)
+                    c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}),
+                              {"Content-Type": "application/json"})
+                    if c.getresponse().status == 200:
+                        c.close()
+                        return p
+                except ConnectionRefusedError:
+                    continue  # nothing listening on this port
+                except OSError:
+                    if attempt == 0:
+                        continue
+                    time.sleep(1.0)  # listening but slow to answer: the game is busy
+            time.sleep(1.0)
         raise MCPError(
             "BeamNG MCP server not found on 127.0.0.1:29292-29311. Start BeamNG.drive (v0.39+) and enable "
             "Options > Advanced > 'Enable MCP server'."
@@ -330,6 +338,7 @@ class RayCar(BeamNGCar):
         self.snapshot: dict = {}
         self.lookahead_m = 0.0  # how far along the road the mod should put the aim point (0 = its own setting)
         self._stop_seen = False  # the mod's in-game Stop button was pressed
+        self.viz: dict | None = None  # extra data for the mod's HUD (set by the pilot, sent with the next command)
 
     def frame(self) -> None:
         return None
@@ -347,6 +356,8 @@ class RayCar(BeamNGCar):
             args["reverse"] = True
         if self.lookahead_m:
             args["lookahead"] = round(self.lookahead_m, 1)
+        if self.viz is not None:  # passed through by the mod to its Fly Brain HUD app
+            args["viz"], self.viz = self.viz, None
         self._parse_sense(self.mcp.call("llm_drive", **args))
         self.last = c
         return self.state
